@@ -600,7 +600,8 @@ it again. Take your time and read as you go.
 
   Soldered the motor backwards? Buttons swapped? Do not desolder
   anything. There are two switches in the interface - "Reverse Motor"
-  and "Reverse Buttons" - that fix both in software. Wire it whichever
+  and "Reverse Buttons" (called "Swap Buttons" in Home Assistant) -
+  that fix both in software. Wire it whichever
   way is physically convenient and sort it out later.
 
 
@@ -690,8 +691,8 @@ it again. Take your time and read as you go.
     - Changing it restarts the blind, about ten seconds after you let go
       of the slider. This is unavoidable: Home Assistant reads a
       number's limits only when it connects to the device, so nothing
-      short of a reconnect will refresh them. The restart is skipped
-      while the blind is moving.
+      short of a reconnect will refresh them. If the blind is moving,
+      the restart waits until it has stopped.
 
     - Lowering the range below a stored travel time trims that time to
       fit. Raising it again does not bring the old value back, so note
@@ -846,7 +847,8 @@ it again. Take your time and read as you go.
     No rewiring needed.
 
   BUTTONS DO THE OPPOSITE OF WHAT THEY SHOULD
-    Open Settings and turn on "Reverse Buttons".
+    Open Settings and turn on "Reverse Buttons" (in Home Assistant:
+    "Swap Buttons").
 
   BLIND SAYS 100% (OR 0%) BUT IS NOT ACTUALLY AT THE END
     Use "Nudge up" / "Nudge down" in Settings - they move the motor even

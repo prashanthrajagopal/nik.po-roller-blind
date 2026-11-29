@@ -20,7 +20,7 @@ for (const [name, content] of [
 document.title = 'Blind';
 
 // ── ESPHome entities ─────────────────────────────────────────────
-// IMPORTANT: these are the entity *names* from roller-motor.yaml, NOT the
+// IMPORTANT: these are the entity *names* from roller-motor-dist.yaml, NOT the
 // YAML `id:` values. ESPHome routes REST URLs by name (or by the name-derived
 // object_id, which is deprecated and removed in 2026.7.0) — the `id:` is only
 // a C++ variable name and never reaches the network. Renaming an entity in the
@@ -28,6 +28,7 @@ document.title = 'Blind';
 const NAME = {
   cover:    'Blind',
   swap:     'Swap Buttons',
+  reverse:  'Reverse Motor',
   openTime: 'Open Duration',
   closeTime:'Close Duration',
   calOpen:  'Calibrate Open',
@@ -38,15 +39,23 @@ const NAME = {
   durMax:   'Duration Range',
 };
 
-// SSE still reports the legacy `{domain}-{object_id}` id, and object_id is the
-// name lowercased with every non-alphanumeric character turned into '_'.
+// The `id` field in SSE events changed format between ESPHome releases:
+//   older:          `{domain}-{object_id}`  e.g. "cover-blind"
+//   2026.7.0 and up: `{domain}/{name}`       e.g. "cover/Blind"
+// (object_id = name lowercased, every non-alphanumeric character -> '_').
+// Normalise both to the new form so the UI works with either firmware build.
 const objectId = n => n.toLowerCase().replace(/[^a-z0-9_-]/g, '_');
-const COVER_ID  = 'cover-'  + objectId(NAME.cover);
-const SWITCH_ID = 'switch-' + objectId(NAME.swap);
-const NUM_OPEN  = 'number-' + objectId(NAME.openTime);
-const NUM_CLOSE = 'number-' + objectId(NAME.closeTime);
-const NUM_NUDGE = 'number-' + objectId(NAME.nudgeStep);
-const NUM_DURMAX = 'number-' + objectId(NAME.durMax);
+const entityId = (domain, name) => `${domain}/${name}`;
+const LEGACY = {};
+const reg = (domain, name) => { LEGACY[`${domain}-${objectId(name)}`] = entityId(domain, name); return entityId(domain, name); };
+const COVER_ID   = reg('cover',  NAME.cover);
+const SWITCH_ID  = reg('switch', NAME.swap);
+const REVERSE_ID = reg('switch', NAME.reverse);
+const NUM_OPEN   = reg('number', NAME.openTime);
+const NUM_CLOSE  = reg('number', NAME.closeTime);
+const NUM_NUDGE  = reg('number', NAME.nudgeStep);
+const NUM_DURMAX = reg('number', NAME.durMax);
+const normId = id => LEGACY[id] || id;
 
 const path = (domain, name) => `/${domain}/${encodeURIComponent(name)}`;
 
@@ -168,6 +177,10 @@ document.body.innerHTML = `
         <div class="toggle" id="reverseToggle"></div>
       </div>
       <div class="stt-row">
+        <span class="stt-label" data-i="reverseMotor">Reverse motor</span>
+        <div class="toggle" id="motorToggle"></div>
+      </div>
+      <div class="stt-row">
         <span class="stt-label" data-i="openTime">Open time</span>
         <div class="stepper">
           <button class="step-btn" data-step="open" data-delta="-0.5">−</button>
@@ -236,7 +249,7 @@ const DICT = {
   en: {
     morning:'Morning', day:'Day', night:'Night', half:'Half',
     position:'POSITION', settings:'Settings',
-    reverse:'Reverse buttons', openTime:'Open time', closeTime:'Close time', sec:'s',
+    reverse:'Reverse buttons', reverseMotor:'Reverse motor', openTime:'Open time', closeTime:'Close time', sec:'s',
     calCap:'EDGE CALIBRATION', calTop:'CAL top', calBottom:'CAL bottom', done:'Done',
     nudgeCap:'MANUAL NUDGE', nudgeUp:'Nudge up', nudgeDn:'Nudge down', nudgeStep:'Nudge step',
     nudgeHint:'Moves the blind even at the ends. Hold to keep going.',
@@ -247,7 +260,7 @@ const DICT = {
   uk: {
     morning:'Ранок', day:'День', night:'Ніч', half:'Пів',
     position:'ПОЗИЦІЯ', settings:'Налаштування',
-    reverse:'Реверс кнопок', openTime:'Час відкриття', closeTime:'Час закриття', sec:'с',
+    reverse:'Реверс кнопок', reverseMotor:'Реверс мотора', openTime:'Час відкриття', closeTime:'Час закриття', sec:'с',
     calCap:'КАЛІБРУВАННЯ КРАЇВ', calTop:'CAL верх', calBottom:'CAL низ', done:'Готово',
     nudgeCap:'РУЧНЕ ПІДСУВАННЯ', nudgeUp:'Підняти', nudgeDn:'Опустити', nudgeStep:'Крок підсування',
     nudgeHint:'Рухає штору навіть у крайніх положеннях. Утримуй, щоб їхати далі.',
@@ -367,9 +380,9 @@ async function setPos(val) {
   await setCover(val);
 }
 
-async function toggleReverse() {
-  const on = $('reverseToggle').classList.contains('on');
-  await api(`${path('switch', NAME.swap)}/${on ? 'turn_off' : 'turn_on'}`, 'POST');
+async function toggleSwitch(toggleId, name) {
+  const on = $(toggleId).classList.contains('on');
+  await api(`${path('switch', name)}/${on ? 'turn_off' : 'turn_on'}`, 'POST');
 }
 
 async function calPosition(which) {
@@ -392,7 +405,7 @@ const STEPPERS = {
 
 // Adopt the real limits announced by the device.
 function applyNumberLimits(data) {
-  const c = Object.values(STEPPERS).find(x => x.id() === data.id);
+  const c = Object.values(STEPPERS).find(x => x.id() === normId(data.id));
   if (!c) return;
   const min = parseFloat(data.min_value), max = parseFloat(data.max_value);
   if (Number.isFinite(min)) c.min = min;
@@ -439,15 +452,21 @@ function connectSSE() {
   es.addEventListener('state', e => {
     try {
       const data = JSON.parse(e.data);
+      data.id = normId(data.id);
       setOnline(true);
       if (data.max_value !== undefined) applyNumberLimits(data);
       if (data.id === COVER_ID) {
-        coverState = data.state || coverState;
+        // `state` is only OPEN/CLOSED; the direction of travel is reported
+        // separately as current_operation (IDLE / OPENING / CLOSING).
+        if (data.current_operation) coverState = String(data.current_operation).toLowerCase();
         if (data.value != null && !isDragging) updateVisual(data.value * 100);
         else refreshStateWord();
       }
       if (data.id === SWITCH_ID) {
         $('reverseToggle').classList.toggle('on', !!data.value);
+      }
+      if (data.id === REVERSE_ID) {
+        $('motorToggle').classList.toggle('on', !!data.value);
       }
       if (data.id === NUM_OPEN)  { openT  = parseFloat(data.value); $('openTimeVal').textContent  = openT.toFixed(1)  + ' ' + d().sec; }
       if (data.id === NUM_CLOSE) { closeT = parseFloat(data.value); $('closeTimeVal').textContent = closeT.toFixed(1) + ' ' + d().sec; }
@@ -527,13 +546,14 @@ slider.addEventListener('change', e => setCover(Number(e.target.value)));
 
 // ── Delegated click handlers ──────────────────────────────────────
 app.addEventListener('click', e => {
-  const t = e.target.closest('[data-pos],[data-cmd],[data-cal],[data-step],#reverseToggle,#btnDone');
+  const t = e.target.closest('[data-pos],[data-cmd],[data-cal],[data-step],#reverseToggle,#motorToggle,#btnDone');
   if (!t) return;
   if (t.dataset.pos  !== undefined) return void setPos(Number(t.dataset.pos));
   if (t.dataset.cmd  !== undefined) return void sendCmd(t.dataset.cmd);
   if (t.dataset.cal  !== undefined) return void calPosition(t.dataset.cal);
   if (t.dataset.step !== undefined) return void stepTime(t.dataset.step, Number(t.dataset.delta));
-  if (t.id === 'reverseToggle')     return void toggleReverse();
+  if (t.id === 'reverseToggle')     return void toggleSwitch('reverseToggle', NAME.swap);
+  if (t.id === 'motorToggle')       return void toggleSwitch('motorToggle', NAME.reverse);
   if (t.id === 'btnDone')           return void closeSettings();
 });
 

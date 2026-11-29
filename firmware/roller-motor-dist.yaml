@@ -211,7 +211,11 @@ switch:
 
 script:
   - id: motor_up
+    mode: restart
     then:
+      - script.stop: motor_down
+      - script.stop: nudge_up
+      - script.stop: nudge_down
       - switch.turn_on: stby
       - delay: 150ms
       - lambda: |-
@@ -235,7 +239,11 @@ script:
           level: 100%
 
   - id: motor_down
+    mode: restart
     then:
+      - script.stop: motor_up
+      - script.stop: nudge_up
+      - script.stop: nudge_down
       - switch.turn_on: stby
       - delay: 150ms
       - lambda: |-
@@ -258,7 +266,22 @@ script:
           id: motor_pwm
           level: 100%
 
+  # Stopping must also cancel any start-up ramp still in progress. motor_up /
+  # motor_down spend ~550 ms stepping the PWM up; without the script.stop lines
+  # a stop issued inside that window (a quick double-press of a button, or
+  # "Stop" right after "Open") would be followed by the ramp's next step,
+  # leaving the motor running while the cover reports it as stopped.
   - id: stop_motor
+    then:
+      - script.stop: motor_up
+      - script.stop: motor_down
+      - script.stop: nudge_up
+      - script.stop: nudge_down
+      - script.execute: motor_off
+
+  # Bare output shutdown, with no script cancellation — safe to call from the
+  # end of a script without stopping the caller.
+  - id: motor_off
     then:
       - output.set_level:
           id: motor_pwm
@@ -303,7 +326,7 @@ script:
                 id: motor_pwm
                 level: 70%
             - delay: !lambda 'return (uint32_t)(id(nudge_step_s) * 1000.0f);'
-            - script.execute: stop_motor
+            - script.execute: motor_off
 
   - id: nudge_down
     mode: restart
@@ -326,7 +349,7 @@ script:
                 id: motor_pwm
                 level: 70%
             - delay: !lambda 'return (uint32_t)(id(nudge_step_s) * 1000.0f);'
-            - script.execute: stop_motor
+            - script.execute: motor_off
 
   # ──────────────────────────────────────────
   # Applying a new Duration Range
@@ -338,19 +361,23 @@ script:
   # one reliable way to trigger that.
   #
   # mode: restart debounces the drag — only the final value schedules a reboot,
-  # six seconds later, and only while the blind is standing still.
+  # six seconds later. If the blind is moving at that point the restart waits
+  # until it has stopped, rather than being skipped and never happening.
   # ──────────────────────────────────────────
   - id: apply_duration_range
     mode: restart
     then:
       - delay: 6s
-      - if:
+      - wait_until:
           condition:
             lambda: 'return id(blind).current_operation == COVER_OPERATION_IDLE;'
-          then:
-            - logger.log: "Duration range changed - restarting so Home Assistant reloads the slider limits"
-            - lambda: 'App.safe_reboot();'
+      - logger.log: "Duration range changed - restarting so Home Assistant reloads the slider limits"
+      - lambda: 'App.safe_reboot();'
 
+  # Finishing a long-press fine-tune. Both are no-ops unless a long-press
+  # is actually in progress (cal_long_dir), and any cover command clears
+  # cal_long_dir, so a Home Assistant command that arrives mid-press is not
+  # mistaken for the end of a calibration.
   - id: cal_finish_up
     then:
       - script.execute: stop_motor
@@ -361,8 +388,13 @@ script:
             float cap = id(num_duration_max).state;
             if (std::isnan(cap)) cap = ${duration_max}.0f;
             if (new_time > cap) new_time = cap;
-            id(open_time_s) = new_time;
-            id(blind).set_open_duration((uint32_t)(new_time * 1000));
+            // Go through the number entity, not the global: its set_action
+            // updates the global and the cover, and the number is what gets
+            // saved to flash and reloaded by on_boot. Writing only the global
+            // made the fine-tune vanish on the next reboot or OTA update.
+            auto call = id(num_open_time).make_call();
+            call.set_value(new_time);
+            call.perform();
             id(blind).position = 1.0f;
             id(blind).current_operation = COVER_OPERATION_IDLE;
             id(blind).publish_state();
@@ -379,8 +411,13 @@ script:
             float cap = id(num_duration_max).state;
             if (std::isnan(cap)) cap = ${duration_max}.0f;
             if (new_time > cap) new_time = cap;
-            id(close_time_s) = new_time;
-            id(blind).set_close_duration((uint32_t)(new_time * 1000));
+            // Go through the number entity, not the global: its set_action
+            // updates the global and the cover, and the number is what gets
+            // saved to flash and reloaded by on_boot. Writing only the global
+            // made the fine-tune vanish on the next reboot or OTA update.
+            auto call = id(num_close_time).make_call();
+            call.set_value(new_time);
+            call.perform();
             id(blind).position = 0.0f;
             id(blind).current_operation = COVER_OPERATION_IDLE;
             id(blind).publish_state();
@@ -657,12 +694,21 @@ cover:
     device_class: shade
     assumed_state: true
     open_action:
+      - globals.set:
+          id: cal_long_dir
+          value: '0'
       - script.execute: motor_up
     open_duration: ${open_duration}
     close_action:
+      - globals.set:
+          id: cal_long_dir
+          value: '0'
       - script.execute: motor_down
     close_duration: ${close_duration}
     stop_action:
+      - globals.set:
+          id: cal_long_dir
+          value: '0'
       - script.execute: stop_motor
 
 button:
@@ -688,7 +734,9 @@ button:
     id: btn_cal_close
     icon: mdi:arrow-collapse-down
     on_press:
-      - script.execute: stop_motor
+      # Stop through the cover so its own travel tracking ends too; stopping
+      # only the motor left the cover still "moving" internally.
+      - cover.stop: blind
       - lambda: |-
           id(blind).position = 0.0;
           id(blind).current_operation = COVER_OPERATION_IDLE;
@@ -699,7 +747,7 @@ button:
     id: btn_cal_open
     icon: mdi:arrow-collapse-up
     on_press:
-      - script.execute: stop_motor
+      - cover.stop: blind
       - lambda: |-
           id(blind).position = 1.0;
           id(blind).current_operation = COVER_OPERATION_IDLE;
